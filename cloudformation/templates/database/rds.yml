@@ -1,0 +1,427 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'RDS database with Multi-AZ deployment and automated backups'
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues: [dev, qa, prod]
+  
+  VpcStackName:
+    Type: String
+    Description: Name of the VPC stack to import values from
+    Default: 'dev-vpc-stack'
+  
+  DBEngine:
+    Type: String
+    Description: Database engine
+    Default: 'mysql'
+    AllowedValues: ['mysql', 'postgres', 'mariadb']
+  
+  DBInstanceClass:
+    Type: String
+    Description: Database instance class
+    Default: 'db.t3.micro'
+    AllowedValues: ['db.t3.micro', 'db.t3.small', 'db.t3.medium', 'db.t3.large', 'db.r5.large', 'db.r5.xlarge']
+  
+  DBName:
+    Type: String
+    Description: Database name
+    Default: 'appdb'
+    MinLength: 1
+    MaxLength: 64
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9]*'
+  
+  DBUsername:
+    Type: String
+    Description: Database master username
+    Default: 'admin'
+    MinLength: 1
+    MaxLength: 16
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9]*'
+  
+  DBPassword:
+    Type: String
+    Description: Database master password
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    AllowedPattern: '[a-zA-Z0-9]*'
+    Default: 'TempPassword123'
+  
+  AllocatedStorage:
+    Type: Number
+    Description: Database allocated storage in GB
+    Default: 20
+    MinValue: 20
+    MaxValue: 1000
+  
+  MaxAllocatedStorage:
+    Type: Number
+    Description: Maximum allocated storage for autoscaling in GB
+    Default: 100
+    MinValue: 20
+    MaxValue: 1000
+  
+  EnableMultiAZ:
+    Type: String
+    Description: Enable Multi-AZ deployment
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  
+  EnableEncryption:
+    Type: String
+    Description: Enable database encryption at rest
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  
+  BackupRetentionPeriod:
+    Type: Number
+    Description: Backup retention period in days
+    Default: 7
+    MinValue: 0
+    MaxValue: 35
+  
+  PreferredBackupWindow:
+    Type: String
+    Description: Preferred backup window (UTC)
+    Default: '03:00-04:00'
+  
+  PreferredMaintenanceWindow:
+    Type: String
+    Description: Preferred maintenance window (UTC)
+    Default: 'sun:04:00-sun:05:00'
+  
+  ProjectName:
+    Type: String
+    Description: Project name for tagging
+    Default: 'ProductionInfra'
+  
+  Owner:
+    Type: String
+    Description: Owner for tagging
+    Default: 'DevOps'
+
+Conditions:
+  EnableMultiAZCondition: !Equals [!Ref EnableMultiAZ, 'true']
+  EnableEncryptionCondition: !Equals [!Ref EnableEncryption, 'true']
+  IsProd: !Equals [!Ref Environment, 'prod']
+  IsMySQL: !Equals [!Ref DBEngine, 'mysql']
+  IsPostgreSQL: !Equals [!Ref DBEngine, 'postgres']
+  IsMariaDB: !Equals [!Ref DBEngine, 'mariadb']
+
+Mappings:
+  EngineMap:
+    mysql:
+      Engine: mysql
+      EngineVersion: '8.0.35'
+      Port: 3306
+      ParameterGroupFamily: mysql8.0
+    postgres:
+      Engine: postgres
+      EngineVersion: '15.4'
+      Port: 5432
+      ParameterGroupFamily: postgres15
+    mariadb:
+      Engine: mariadb
+      EngineVersion: '10.11.5'
+      Port: 3306
+      ParameterGroupFamily: mariadb10.11
+
+  EnvironmentMap:
+    dev:
+      MultiAZ: false
+      BackupRetention: 1
+      MonitoringInterval: 0
+      PerformanceInsights: false
+    qa:
+      MultiAZ: false
+      BackupRetention: 7
+      MonitoringInterval: 60
+      PerformanceInsights: true
+    prod:
+      MultiAZ: true
+      BackupRetention: 30
+      MonitoringInterval: 60
+      PerformanceInsights: true
+
+Resources:
+  # DB Subnet Group
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${Environment}-db-subnet-group'
+      DBSubnetGroupDescription: Subnet group for RDS database
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${VpcStackName}-PrivateSubnet1Id'
+        - Fn::ImportValue: !Sub '${VpcStackName}-PrivateSubnet2Id'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-db-subnet-group'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # DB Parameter Group
+  DBParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub '${Environment}-${DBEngine}-params'
+      Description: !Sub 'Parameter group for ${DBEngine} database'
+      Family: !FindInMap [EngineMap, !Ref DBEngine, ParameterGroupFamily]
+      Parameters: !If
+        - IsMySQL
+        - innodb_buffer_pool_size: '{DBInstanceClassMemory*3/4}'
+          max_connections: '1000'
+          slow_query_log: '1'
+          long_query_time: '2'
+          general_log: '0'
+        - !If
+          - IsPostgreSQL
+          - shared_preload_libraries: 'pg_stat_statements'
+            log_statement: 'all'
+            log_min_duration_statement: '1000'
+            max_connections: '200'
+          - !If
+            - IsMariaDB
+            - innodb_buffer_pool_size: '{DBInstanceClassMemory*3/4}'
+              max_connections: '1000'
+              slow_query_log: '1'
+              long_query_time: '2'
+            - !Ref 'AWS::NoValue'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-${DBEngine}-params'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Security Group for RDS
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${Environment}-database-sg'
+      GroupDescription: Security group for RDS database
+      VpcId:
+        Fn::ImportValue: !Sub '${VpcStackName}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !FindInMap [EngineMap, !Ref DBEngine, Port]
+          ToPort: !FindInMap [EngineMap, !Ref DBEngine, Port]
+          CidrIp:
+            Fn::ImportValue: !Sub '${VpcStackName}-VpcCidr'
+          Description: !Sub 'Database access from VPC on port ${FindInMap [EngineMap, !Ref DBEngine, Port]}'
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-database-sg'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # Enhanced Monitoring Role
+  EnhancedMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-rds-monitoring-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: monitoring.rds.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-rds-monitoring-role'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # RDS Instance
+  DatabaseInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub '${Environment}-${DBEngine}-db'
+      DBName: !Ref DBName
+      Engine: !FindInMap [EngineMap, !Ref DBEngine, Engine]
+      EngineVersion: !FindInMap [EngineMap, !Ref DBEngine, EngineVersion]
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref AllocatedStorage
+      MaxAllocatedStorage: !Ref MaxAllocatedStorage
+      StorageType: gp2
+      StorageEncrypted: !Ref EnableEncryptionCondition
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      DBParameterGroupName: !Ref DBParameterGroup
+      MultiAZ: !If
+        - EnableMultiAZCondition
+        - true
+        - !FindInMap [EnvironmentMap, !Ref Environment, MultiAZ]
+      BackupRetentionPeriod: !FindInMap [EnvironmentMap, !Ref Environment, BackupRetention]
+      PreferredBackupWindow: !Ref PreferredBackupWindow
+      PreferredMaintenanceWindow: !Ref PreferredMaintenanceWindow
+      MonitoringInterval: !FindInMap [EnvironmentMap, !Ref Environment, MonitoringInterval]
+      MonitoringRoleArn: !If
+        - IsProd
+        - !GetAtt EnhancedMonitoringRole.Arn
+        - !Ref 'AWS::NoValue'
+      EnablePerformanceInsights: !FindInMap [EnvironmentMap, !Ref Environment, PerformanceInsights]
+      PerformanceInsightsRetentionPeriod: !If
+        - IsProd
+        - 731  # 2 years for production
+        - 7    # 7 days for non-production
+      DeletionProtection: !If [IsProd, true, false]
+      CopyTagsToSnapshot: true
+      EnableCloudwatchLogsExports: !If
+        - IsMySQL
+        - ['error', 'general', 'slowquery']
+        - !If
+          - IsPostgreSQL
+          - ['postgresql']
+          - !If
+            - IsMariaDB
+            - ['error', 'general', 'slowquery']
+            - !Ref 'AWS::NoValue'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-${DBEngine}-db'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Engine
+          Value: !Ref DBEngine
+
+  # Read Replica (for production)
+  ReadReplica:
+    Type: AWS::RDS::DBInstance
+    Condition: IsProd
+    Properties:
+      DBInstanceIdentifier: !Sub '${Environment}-${DBEngine}-read-replica'
+      SourceDBInstanceIdentifier: !Ref DatabaseInstance
+      DBInstanceClass: !Ref DBInstanceClass
+      PubliclyAccessible: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-${DBEngine}-read-replica'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Purpose
+          Value: ReadReplica
+
+  # CloudWatch Alarms
+  DatabaseCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-database-cpu-high'
+      AlarmDescription: Database CPU utilization is too high
+      MetricName: CPUUtilization
+      Namespace: AWS/RDS
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DatabaseInstance
+      TreatMissingData: notBreaching
+
+  DatabaseConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-database-connections-high'
+      AlarmDescription: Database connection count is too high
+      MetricName: DatabaseConnections
+      Namespace: AWS/RDS
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DatabaseInstance
+      TreatMissingData: notBreaching
+
+  DatabaseFreeStorageSpaceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-database-free-storage-low'
+      AlarmDescription: Database free storage space is low
+      MetricName: FreeStorageSpace
+      Namespace: AWS/RDS
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2000000000  # 2GB in bytes
+      ComparisonOperator: LessThanThreshold
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DatabaseInstance
+      TreatMissingData: notBreaching
+
+Outputs:
+  DatabaseEndpoint:
+    Description: RDS database endpoint
+    Value: !GetAtt DatabaseInstance.Endpoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseEndpoint'
+
+  DatabasePort:
+    Description: RDS database port
+    Value: !GetAtt DatabaseInstance.Endpoint.Port
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabasePort'
+
+  DatabaseName:
+    Description: Database name
+    Value: !Ref DBName
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseName'
+
+  DatabaseUsername:
+    Description: Database master username
+    Value: !Ref DBUsername
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseUsername'
+
+  DatabaseSecurityGroupId:
+    Description: Database security group ID
+    Value: !Ref DatabaseSecurityGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseSecurityGroupId'
+
+  ReadReplicaEndpoint:
+    Condition: IsProd
+    Description: Read replica endpoint
+    Value: !GetAtt ReadReplica.Endpoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-ReadReplicaEndpoint'
+
+  DBSubnetGroupName:
+    Description: DB subnet group name
+    Value: !Ref DBSubnetGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-DBSubnetGroupName'

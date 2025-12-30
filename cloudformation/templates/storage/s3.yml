@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'S3 buckets for application storage with security best practices'
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: dev
+    AllowedValues: [dev, qa, prod]
+  
+  ProjectName:
+    Type: String
+    Description: Project name for bucket naming
+    Default: 'production-infra'
+  
+  Owner:
+    Type: String
+    Description: Owner for tagging
+    Default: 'DevOps'
+  
+  EnableVersioning:
+    Type: String
+    Description: Enable S3 bucket versioning
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  
+  EnableEncryption:
+    Type: String
+    Description: Enable S3 bucket encryption
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  
+  EnableLogging:
+    Type: String
+    Description: Enable S3 access logging
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  
+  RetentionDays:
+    Type: Number
+    Description: Number of days to retain objects in lifecycle policy
+    Default: 90
+    MinValue: 1
+    MaxValue: 3650
+
+Conditions:
+  EnableVersioningCondition: !Equals [!Ref EnableVersioning, 'true']
+  EnableEncryptionCondition: !Equals [!Ref EnableEncryption, 'true']
+  EnableLoggingCondition: !Equals [!Ref EnableLogging, 'true']
+  IsProd: !Equals [!Ref Environment, 'prod']
+
+Mappings:
+  EnvironmentMap:
+    dev:
+      TransitionToIA: 30
+      TransitionToGlacier: 90
+      ExpirationDays: 365
+    qa:
+      TransitionToIA: 30
+      TransitionToGlacier: 90
+      ExpirationDays: 180
+    prod:
+      TransitionToIA: 30
+      TransitionToGlacier: 365
+      ExpirationDays: 2555  # 7 years
+
+Resources:
+  # Main Application Bucket
+  ApplicationBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-app-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: !If [EnableVersioningCondition, 'Enabled', 'Suspended']
+      BucketEncryption: !If
+        - EnableEncryptionCondition
+        - ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+              BucketKeyEnabled: true
+        - !Ref 'AWS::NoValue'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LoggingConfiguration: !If
+        - EnableLoggingCondition
+        - DestinationBucketName: !Ref LoggingBucket
+          LogFilePrefix: 'access-logs/'
+        - !Ref 'AWS::NoValue'
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionRule
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: !FindInMap [EnvironmentMap, !Ref Environment, TransitionToIA]
+                StorageClass: STANDARD_IA
+              - TransitionInDays: !FindInMap [EnvironmentMap, !Ref Environment, TransitionToGlacier]
+                StorageClass: GLACIER
+            ExpirationInDays: !FindInMap [EnvironmentMap, !Ref Environment, ExpirationDays]
+          - Id: IncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      NotificationConfiguration:
+        CloudWatchConfigurations:
+          - Event: s3:ObjectCreated:*
+            CloudWatchConfiguration:
+              LogGroupName: !Ref S3LogGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-app-bucket'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Purpose
+          Value: Application Storage
+
+  # Logging Bucket (if logging is enabled)
+  LoggingBucket:
+    Type: AWS::S3::Bucket
+    Condition: EnableLoggingCondition
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-logs-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: LogRetention
+            Status: Enabled
+            ExpirationInDays: !Ref RetentionDays
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-logs-bucket'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Purpose
+          Value: Access Logging
+
+  # Backup Bucket (for production)
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    Condition: IsProd
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-backup-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      ReplicationConfiguration:
+        Role: !GetAtt ReplicationRole.Arn
+        Rules:
+          - Id: ReplicateToSecondaryRegion
+            Status: Enabled
+            Prefix: ''
+            Destination:
+              Bucket: !Sub 'arn:aws:s3:::${ProjectName}-${Environment}-backup-replica-${AWS::AccountId}'
+              StorageClass: STANDARD_IA
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-backup-bucket'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Purpose
+          Value: Backup Storage
+
+  # CloudWatch Log Group for S3 events
+  S3LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/s3/${ProjectName}-${Environment}'
+      RetentionInDays: !Ref RetentionDays
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-${Environment}-s3-logs'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # IAM Role for S3 Replication (production only)
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: IsProd
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-s3-replication-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReplicationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObjectVersionForReplication
+                  - s3:GetObjectVersionAcl
+                Resource: !Sub '${BackupBucket}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Ref BackupBucket
+              - Effect: Allow
+                Action:
+                  - s3:ReplicateObject
+                  - s3:ReplicateDelete
+                Resource: !Sub 'arn:aws:s3:::${ProjectName}-${Environment}-backup-replica-${AWS::AccountId}/*'
+
+  # Bucket Policies
+  ApplicationBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ApplicationBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureConnections
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub '${ApplicationBucket}/*'
+              - !Ref ApplicationBucket
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+          - Sid: DenyUnencryptedObjectUploads
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:PutObject'
+            Resource: !Sub '${ApplicationBucket}/*'
+            Condition:
+              StringNotEquals:
+                's3:x-amz-server-side-encryption': 'AES256'
+
+  # CloudWatch Metrics for monitoring
+  BucketSizeMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref S3LogGroup
+      FilterPattern: '[timestamp, request_id, remote_ip, requester, request_id, operation, bucket, key, request_uri, http_status, error_code, bytes_sent, object_size, total_time, turn_around_time, referrer, user_agent, version_id]'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'S3/${ProjectName}'
+          MetricName: ObjectSize
+          MetricValue: '$object_size'
+          DefaultValue: 0
+
+Outputs:
+  ApplicationBucketName:
+    Description: Name of the application S3 bucket
+    Value: !Ref ApplicationBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ApplicationBucketName'
+
+  ApplicationBucketArn:
+    Description: ARN of the application S3 bucket
+    Value: !GetAtt ApplicationBucket.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ApplicationBucketArn'
+
+  ApplicationBucketDomainName:
+    Description: Domain name of the application S3 bucket
+    Value: !GetAtt ApplicationBucket.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-ApplicationBucketDomainName'
+
+  LoggingBucketName:
+    Condition: EnableLoggingCondition
+    Description: Name of the logging S3 bucket
+    Value: !Ref LoggingBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-LoggingBucketName'
+
+  BackupBucketName:
+    Condition: IsProd
+    Description: Name of the backup S3 bucket
+    Value: !Ref BackupBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BackupBucketName'
+
+  S3LogGroupName:
+    Description: CloudWatch Log Group for S3 events
+    Value: !Ref S3LogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-S3LogGroupName'

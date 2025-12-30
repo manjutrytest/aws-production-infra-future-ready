@@ -1,0 +1,30 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "prod"
+  },
+  {
+    "ParameterKey": "ProjectName",
+    "ParameterValue": "production-infra"
+  },
+  {
+    "ParameterKey": "Owner",
+    "ParameterValue": "DevOps"
+  },
+  {
+    "ParameterKey": "EnableVersioning",
+    "ParameterValue": "true"
+  },
+  {
+    "ParameterKey": "EnableEncryption",
+    "ParameterValue": "true"
+  },
+  {
+    "ParameterKey": "EnableLogging",
+    "ParameterValue": "true"
+  },
+  {
+    "ParameterKey": "RetentionDays",
+    "ParameterValue": "2555"
+  }
+]

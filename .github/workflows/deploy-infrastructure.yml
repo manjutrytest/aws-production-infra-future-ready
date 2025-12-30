@@ -1,0 +1,254 @@
+name: Deploy AWS Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - qa
+          - prod
+      deploy_vpc:
+        description: 'Deploy VPC infrastructure'
+        required: true
+        default: true
+        type: boolean
+      deploy_ec2:
+        description: 'Deploy EC2 instances'
+        required: true
+        default: true
+        type: boolean
+      deploy_rds:
+        description: 'Deploy RDS database'
+        required: true
+        default: false
+        type: boolean
+      deploy_storage:
+        description: 'Deploy S3 storage'
+        required: true
+        default: true
+        type: boolean
+      aws_region:
+        description: 'AWS Region'
+        required: true
+        default: 'eu-north-1'
+        type: string
+      role_arn:
+        description: 'IAM Role ARN for deployment'
+        required: true
+        default: 'arn:aws:iam::588681235095:role/GitHubActionsCloudFormationRole'
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ inputs.aws_region }}
+  ENVIRONMENT: ${{ inputs.environment }}
+
+jobs:
+  validate:
+    name: Validate CloudFormation Templates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role_arn }}
+          role-session-name: GitHubActions-Validate-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate CloudFormation templates
+        run: |
+          echo "Validating CloudFormation templates..."
+          for template in cloudformation/templates/**/*.yml cloudformation/templates/**/*.yaml; do
+            if [ -f "$template" ]; then
+              echo "Validating $template"
+              aws cloudformation validate-template --template-body file://$template
+            fi
+          done
+
+  deploy-network:
+    name: Deploy Network Infrastructure
+    runs-on: ubuntu-latest
+    needs: validate
+    if: ${{ inputs.deploy_vpc == true }}
+    outputs:
+      vpc-id: ${{ steps.deploy-vpc.outputs.vpc-id }}
+      private-subnet-ids: ${{ steps.deploy-vpc.outputs.private-subnet-ids }}
+      public-subnet-ids: ${{ steps.deploy-vpc.outputs.public-subnet-ids }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role_arn }}
+          role-session-name: GitHubActions-Network-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy VPC Stack
+        id: deploy-vpc
+        run: |
+          STACK_NAME="${ENVIRONMENT}-vpc-stack"
+          TEMPLATE_FILE="cloudformation/templates/network/vpc.yml"
+          PARAMETERS_FILE="cloudformation/parameters/${ENVIRONMENT}/vpc-parameters.json"
+          
+          echo "Deploying VPC stack: $STACK_NAME"
+          
+          # Create change set
+          aws cloudformation create-change-set \
+            --stack-name $STACK_NAME \
+            --template-body file://$TEMPLATE_FILE \
+            --parameters file://$PARAMETERS_FILE \
+            --change-set-name "deploy-$(date +%Y%m%d-%H%M%S)" \
+            --capabilities CAPABILITY_IAM \
+            --tags Key=Environment,Value=$ENVIRONMENT Key=Project,Value=ProductionInfra Key=ManagedBy,Value=GitHubActions
+          
+          # Wait for change set creation
+          aws cloudformation wait change-set-create-complete \
+            --stack-name $STACK_NAME \
+            --change-set-name "deploy-$(date +%Y%m%d-%H%M%S)"
+          
+          # Execute change set
+          aws cloudformation execute-change-set \
+            --stack-name $STACK_NAME \
+            --change-set-name "deploy-$(date +%Y%m%d-%H%M%S)"
+          
+          # Wait for stack completion
+          aws cloudformation wait stack-create-complete --stack-name $STACK_NAME || \
+          aws cloudformation wait stack-update-complete --stack-name $STACK_NAME
+          
+          # Get outputs
+          VPC_ID=$(aws cloudformation describe-stacks --stack-name $STACK_NAME --query 'Stacks[0].Outputs[?OutputKey==`VpcId`].OutputValue' --output text)
+          PRIVATE_SUBNETS=$(aws cloudformation describe-stacks --stack-name $STACK_NAME --query 'Stacks[0].Outputs[?OutputKey==`PrivateSubnetIds`].OutputValue' --output text)
+          PUBLIC_SUBNETS=$(aws cloudformation describe-stacks --stack-name $STACK_NAME --query 'Stacks[0].Outputs[?OutputKey==`PublicSubnetIds`].OutputValue' --output text)
+          
+          echo "vpc-id=$VPC_ID" >> $GITHUB_OUTPUT
+          echo "private-subnet-ids=$PRIVATE_SUBNETS" >> $GITHUB_OUTPUT
+          echo "public-subnet-ids=$PUBLIC_SUBNETS" >> $GITHUB_OUTPUT
+
+  deploy-storage:
+    name: Deploy Storage Infrastructure
+    runs-on: ubuntu-latest
+    needs: validate
+    if: ${{ inputs.deploy_storage == true }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role_arn }}
+          role-session-name: GitHubActions-Storage-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy S3 Stack
+        run: |
+          STACK_NAME="${ENVIRONMENT}-storage-stack"
+          TEMPLATE_FILE="cloudformation/templates/storage/s3.yml"
+          PARAMETERS_FILE="cloudformation/parameters/${ENVIRONMENT}/storage-parameters.json"
+          
+          echo "Deploying Storage stack: $STACK_NAME"
+          
+          aws cloudformation deploy \
+            --stack-name $STACK_NAME \
+            --template-file $TEMPLATE_FILE \
+            --parameter-overrides file://$PARAMETERS_FILE \
+            --capabilities CAPABILITY_IAM \
+            --tags Environment=$ENVIRONMENT Project=ProductionInfra ManagedBy=GitHubActions \
+            --no-fail-on-empty-changeset
+
+  deploy-compute:
+    name: Deploy Compute Infrastructure
+    runs-on: ubuntu-latest
+    needs: [validate, deploy-network]
+    if: ${{ inputs.deploy_ec2 == true && always() && (needs.deploy-network.result == 'success' || needs.deploy-network.result == 'skipped') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role_arn }}
+          role-session-name: GitHubActions-Compute-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy EC2 Stack
+        run: |
+          STACK_NAME="${ENVIRONMENT}-compute-stack"
+          TEMPLATE_FILE="cloudformation/templates/compute/ec2.yml"
+          PARAMETERS_FILE="cloudformation/parameters/${ENVIRONMENT}/compute-parameters.json"
+          
+          echo "Deploying Compute stack: $STACK_NAME"
+          
+          aws cloudformation deploy \
+            --stack-name $STACK_NAME \
+            --template-file $TEMPLATE_FILE \
+            --parameter-overrides file://$PARAMETERS_FILE \
+            --capabilities CAPABILITY_IAM \
+            --tags Environment=$ENVIRONMENT Project=ProductionInfra ManagedBy=GitHubActions \
+            --no-fail-on-empty-changeset
+
+  deploy-database:
+    name: Deploy Database Infrastructure
+    runs-on: ubuntu-latest
+    needs: [validate, deploy-network]
+    if: ${{ inputs.deploy_rds == true && always() && (needs.deploy-network.result == 'success' || needs.deploy-network.result == 'skipped') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role_arn }}
+          role-session-name: GitHubActions-Database-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy RDS Stack
+        run: |
+          STACK_NAME="${ENVIRONMENT}-database-stack"
+          TEMPLATE_FILE="cloudformation/templates/database/rds.yml"
+          PARAMETERS_FILE="cloudformation/parameters/${ENVIRONMENT}/database-parameters.json"
+          
+          echo "Deploying Database stack: $STACK_NAME"
+          
+          aws cloudformation deploy \
+            --stack-name $STACK_NAME \
+            --template-file $TEMPLATE_FILE \
+            --parameter-overrides file://$PARAMETERS_FILE \
+            --capabilities CAPABILITY_IAM \
+            --tags Environment=$ENVIRONMENT Project=ProductionInfra ManagedBy=GitHubActions \
+            --no-fail-on-empty-changeset
+
+  deployment-summary:
+    name: Deployment Summary
+    runs-on: ubuntu-latest
+    needs: [deploy-network, deploy-storage, deploy-compute, deploy-database]
+    if: always()
+    steps:
+      - name: Generate deployment summary
+        run: |
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Region**: ${{ inputs.aws_region }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **VPC Deployed**: ${{ inputs.deploy_vpc }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **EC2 Deployed**: ${{ inputs.deploy_ec2 }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **RDS Deployed**: ${{ inputs.deploy_rds }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Storage Deployed**: ${{ inputs.deploy_storage }}" >> $GITHUB_STEP_SUMMARY
+          
+          if [ "${{ needs.deploy-network.outputs.vpc-id }}" != "" ]; then
+            echo "- **VPC ID**: ${{ needs.deploy-network.outputs.vpc-id }}" >> $GITHUB_STEP_SUMMARY
+          fi

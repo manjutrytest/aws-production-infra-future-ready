@@ -1,0 +1,62 @@
+name: Validate CloudFormation Templates
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'cloudformation/templates/**'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'cloudformation/templates/**'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Templates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::588681235095:role/GitHubActionsCloudFormationRole
+          role-session-name: GitHubActions-Validate-${{ github.run_id }}
+          aws-region: eu-north-1
+
+      - name: Validate CloudFormation templates
+        run: |
+          echo "Validating CloudFormation templates..."
+          VALIDATION_FAILED=false
+          
+          for template in cloudformation/templates/**/*.yml cloudformation/templates/**/*.yaml; do
+            if [ -f "$template" ]; then
+              echo "Validating $template"
+              if ! aws cloudformation validate-template --template-body file://$template; then
+                echo "❌ Validation failed for $template"
+                VALIDATION_FAILED=true
+              else
+                echo "✅ Validation passed for $template"
+              fi
+            fi
+          done
+          
+          if [ "$VALIDATION_FAILED" = true ]; then
+            echo "❌ One or more templates failed validation"
+            exit 1
+          else
+            echo "✅ All templates passed validation"
+          fi
+
+      - name: Lint CloudFormation templates
+        run: |
+          echo "Installing cfn-lint..."
+          pip install cfn-lint
+          
+          echo "Linting CloudFormation templates..."
+          cfn-lint cloudformation/templates/**/*.yml cloudformation/templates/**/*.yaml || true

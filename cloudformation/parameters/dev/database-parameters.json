@@ -1,0 +1,66 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "dev"
+  },
+  {
+    "ParameterKey": "VpcStackName",
+    "ParameterValue": "dev-vpc-stack"
+  },
+  {
+    "ParameterKey": "DBEngine",
+    "ParameterValue": "mysql"
+  },
+  {
+    "ParameterKey": "DBInstanceClass",
+    "ParameterValue": "db.t3.micro"
+  },
+  {
+    "ParameterKey": "DBName",
+    "ParameterValue": "devappdb"
+  },
+  {
+    "ParameterKey": "DBUsername",
+    "ParameterValue": "admin"
+  },
+  {
+    "ParameterKey": "DBPassword",
+    "ParameterValue": "DevPassword123"
+  },
+  {
+    "ParameterKey": "AllocatedStorage",
+    "ParameterValue": "20"
+  },
+  {
+    "ParameterKey": "MaxAllocatedStorage",
+    "ParameterValue": "50"
+  },
+  {
+    "ParameterKey": "EnableMultiAZ",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "EnableEncryption",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "BackupRetentionPeriod",
+    "ParameterValue": "1"
+  },
+  {
+    "ParameterKey": "PreferredBackupWindow",
+    "ParameterValue": "03:00-04:00"
+  },
+  {
+    "ParameterKey": "PreferredMaintenanceWindow",
+    "ParameterValue": "sun:04:00-sun:05:00"
+  },
+  {
+    "ParameterKey": "ProjectName",
+    "ParameterValue": "ProductionInfra"
+  },
+  {
+    "ParameterKey": "Owner",
+    "ParameterValue": "DevOps"
+  }
+]
